@@ -1,7 +1,8 @@
 name: Release
 
-# Push a version tag (e.g. v1.1.0) to publish a GitHub release whose notes come
-# from that version's section of CHANGELOG.md, with the script attached.
+# Push a version tag (e.g. v1.1.0), or create the release on github.com, and this
+# fills in the release notes from that version's section of CHANGELOG.md and
+# attaches the script.
 on:
   push:
     tags: ["v*"]
@@ -33,5 +34,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" unifi_bulk_import_dns.py \
-            --title "$GITHUB_REF_NAME" --notes-file notes.md --verify-tag
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            # created on github.com already: fill in the notes and attach the script
+            gh release edit "$GITHUB_REF_NAME" --notes-file notes.md
+            gh release upload "$GITHUB_REF_NAME" unifi_bulk_import_dns.py --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" unifi_bulk_import_dns.py \
+              --title "$GITHUB_REF_NAME" --notes-file notes.md --verify-tag
+          fi
