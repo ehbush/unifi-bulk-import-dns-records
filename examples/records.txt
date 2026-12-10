@@ -1,0 +1,17 @@
+# Any mix of these line formats works. Blank lines and # comments are ignored.
+
+# hosts-file style: IP followed by one or more names
+192.168.1.10  nas.home.lan nas
+fd00::10      nas.home.lan
+
+# name then value, separated by spaces, commas, semicolons, tabs, | or ->
+printer.home.lan, 192.168.1.11
+hass.home.lan -> 192.168.1.21
+
+# explicit types, optional TTL in seconds, optional "disabled"
+A     grafana.home.lan  192.168.1.30  600
+CNAME ha.home.lan       hass.home.lan
+old-cam.home.lan 192.168.1.60 disabled
+
+# BIND zone-file style lines work too
+media.home.lan. 300 IN CNAME nas.home.lan.

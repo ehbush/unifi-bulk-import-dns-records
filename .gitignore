@@ -1,0 +1,19 @@
+# Secrets - these hold your UniFi API key. Never commit them.
+.env
+*.env
+!config.example.env
+config.env
+*.key
+api-key*
+
+# Inputs and reports can contain internal hostnames and IP addresses
+*.tar.gz
+*.zip
+report*.json
+report*.csv
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/

@@ -1,0 +1,9 @@
+type,domain,value,ttl,enabled,comment
+A,nas.home.lan,192.168.1.10,300,true,Synology
+AAAA,nas.home.lan,fd00::10,,,
+A,printer.home.lan,192.168.1.11,,,
+A,hass.home.lan,192.168.1.21,,,Home Assistant
+CNAME,ha.home.lan,hass.home.lan,3600,,
+CNAME,media.home.lan,nas.home.lan,,,
+A,old-cam.home.lan,192.168.1.60,,false,kept but disabled
+,router.home.lan,192.168.1.1,,,type is worked out from the value
