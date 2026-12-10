@@ -376,4 +376,4 @@ See [`CHANGELOG.md`](CHANGELOG.md) for release notes.
 
 ## License
 
-[MIT](LICENSE) © ehbush. Not affiliated with Ubiquiti Inc. or Pi-hole LLC.
+[MIT](LICENSE) © ehbush. Not affiliated with or endorsed by Ubiquiti Inc. or Pi-hole LLC. UniFi is a trademark of Ubiquiti Inc.
