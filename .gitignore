@@ -17,3 +17,6 @@ __pycache__/
 *.pyc
 .venv/
 venv/
+
+# Backups of your UniFi DNS records (contain internal hostnames/IPs)
+unifi-dns-backups/

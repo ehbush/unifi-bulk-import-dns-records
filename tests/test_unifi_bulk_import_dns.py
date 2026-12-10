@@ -1,5 +1,5 @@
 """
-Test suite for unifi_import_dns.py - standard library only.
+Test suite for unifi_bulk_import_dns.py - standard library only.
 
     python3 -m unittest discover -s tests -v
 """
@@ -19,11 +19,11 @@ import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-SCRIPT = os.path.join(ROOT, "unifi_import_dns.py")
+SCRIPT = os.path.join(ROOT, "unifi_bulk_import_dns.py")
 sys.path.insert(0, ROOT)
 sys.path.insert(0, HERE)
 
-import unifi_import_dns as uid  # noqa: E402
+import unifi_bulk_import_dns as uid  # noqa: E402
 from mock_unifi import API_KEY, MockUniFi  # noqa: E402
 
 
@@ -117,10 +117,21 @@ class TestCsvHeader(unittest.TestCase):
         self.assertEqual(r.fmt, "CSV with header")
         self.assertEqual(recs(r), [
             ("A", "nas.home.lan", "192.168.1.10", 300, True),
-            ("A", "printer.home.lan", "192.168.1.11", None, True),
+            ("A", "printer.home.lan", "192.168.1.11", 0, True),
             ("AAAA", "nas.home.lan", "fd00::10", None, True),
             ("CNAME", "media.home.lan", "nas.home.lan", 3600, True),
             ("A", "router.home.lan", "192.168.1.1", None, True)])
+
+    def test_ttl_auto_and_numbers(self):
+        r = parse("type,domain,value,ttl\nA,a.lan,10.0.0.1,AUTO\nA,b.lan,10.0.0.2,600\nA,c.lan,10.0.0.3,\n")
+        self.assertEqual([x[3] for x in recs(r)], [0, 600, None])
+        self.assertEqual(uid.parse_ttl_arg("auto"), 0)
+        self.assertEqual(uid.parse_ttl_arg("300"), 300)
+        for bad in ("-5", "abc", "604801"):
+            with self.assertRaises(Exception):
+                uid.parse_ttl_arg(bad)
+        self.assertEqual(uid.fmt_ttl(0), "auto")
+        self.assertEqual(uid.fmt_ttl(300), "300")
 
     def test_header_aliases_column_order_and_bom(self):
         r = parse("﻿IP Address,Hostname,Notes,Enabled\n10.0.0.1,a.lan,printer,no\n")
@@ -341,6 +352,60 @@ class E2E(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("7 unchanged", out)
 
+    def test_default_ttl_is_auto_and_custom_ttl(self):
+        code, out = self.run_tool("--yes", stdin="10.3.3.3 autottl.lan\n")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.mock.by_domain("autottl.lan")[0]["ttlSeconds"], 0)
+        self.assertIn("auto (UniFi decides; sent as 0)", out)
+        code, out = self.run_tool("--yes", "--ttl", "900", stdin="10.3.3.4 fixedttl.lan\n")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.mock.by_domain("fixedttl.lan")[0]["ttlSeconds"], 900)
+
+    def test_backup_written_before_changes_and_restores(self):
+        before = {p["domain"]: dict(p) for p in self.mock.store.values()}
+        code, out = self.run_tool("-i", self.records, "--yes", "--on-conflict", "overwrite",
+                                  "--backup-dir", "bk")
+        self.assertEqual(code, 0, out)
+        files = sorted(os.listdir(os.path.join(self.tmp, "bk")))
+        self.assertEqual(len(files), 2)
+        jpath = os.path.join(self.tmp, "bk", files[1])
+        cpath = os.path.join(self.tmp, "bk", files[0])
+        self.assertTrue(jpath.endswith(".json") and cpath.endswith(".csv"))
+        with open(jpath) as fh:
+            data = json.load(fh)
+        self.assertEqual(data["count"], len(before))
+        self.assertEqual({p["domain"]: p for p in data["policies"]}["printer.home.lan"]["ipv4Address"],
+                         "192.168.1.99")  # the value *before* the overwrite
+        self.assertNotIn(API_KEY, json.dumps(data))
+        self.assertIn("Backup of the records that were on UniFi before this run", out)
+        self.assertIn(cpath.split(os.sep)[-1], out)
+        # the CSV backup is re-importable and puts the old values back
+        code, out = self.run_tool("-i", cpath, "--yes", "--on-conflict", "overwrite", "--no-backup")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.mock.by_domain("printer.home.lan")[0]["ipv4Address"], "192.168.1.99")
+        self.assertEqual([p["type"] for p in self.mock.by_domain("grafana.home.lan")], ["A_RECORD"])
+        self.assertFalse(self.mock.by_domain("plex.home.lan")[0]["enabled"])
+        self.assertIn("record type MX_RECORD isn't imported", out)  # other types listed, not imported
+
+    def test_backup_taken_even_when_writes_fail_and_on_dry_run(self):
+        self.mock.fail_domains = {"new.home.lan"}
+        code, out = self.run_tool("-i", self.records, "--yes")
+        self.assertEqual(code, uid.EXIT_PARTIAL)
+        self.assertIn("Backup of the records that were on UniFi before this run", out)
+        code, out = self.run_tool("-i", self.records, "--dry-run", "--backup-dir", "dry")
+        self.assertEqual(len(os.listdir(os.path.join(self.tmp, "dry"))), 2)
+        code, out = self.run_tool("-i", self.records, "--dry-run", "--no-backup", "--backup-dir", "none")
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "none")))
+        self.assertIn("not taken (--no-backup)", out)
+
+    def test_unwritable_backup_dir_stops_before_changes(self):
+        blocker = os.path.join(self.tmp, "file")
+        open(blocker, "w").close()
+        code, out = self.run_tool("-i", self.records, "--yes", "--backup-dir", os.path.join(blocker, "sub"))
+        self.assertEqual(code, uid.EXIT_BACKUP)
+        self.assertIn("Nothing has been changed", out)
+        self.assertEqual(self.mock.writes, 0)
+
     def test_skip_is_default_without_terminal(self):
         code, out = self.run_tool("-i", self.records, "--yes")
         self.assertEqual(code, 0, out)
@@ -476,6 +541,7 @@ class E2E(unittest.TestCase):
         out, _ = p.communicate(timeout=30)
         self.assertEqual(p.returncode, uid.EXIT_ABORT, out)
         self.assertIn("may also have been saved", out)
+        self.assertIn("unifi-dns-backup_", out)
         self.assertIn("not attempted", out)
         self.assertIn("PER-RECORD DETAIL", out)
 
@@ -505,7 +571,7 @@ class E2E(unittest.TestCase):
             tls.stop()
 
     def test_cli_validation(self):
-        for args, needle in ((["--ttl", "-1"], "--ttl"), (["--types", "MX"], "unsupported --types"),
+        for args, needle in ((["--ttl", "-1"], "--ttl"), (["--ttl", "soon"], "must be 'auto'"), (["--types", "MX"], "unsupported --types"),
                              (["--include", "("], "regular expression")):
             code, out = self.run_tool(*args)
             self.assertEqual(code, 2)

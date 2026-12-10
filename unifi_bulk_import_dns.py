@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-unifi_import_dns.py - Bulk-import local DNS records (A / AAAA / CNAME) into UniFi Network.
+unifi_bulk_import_dns.py - Bulk-import local DNS records (A / AAAA / CNAME) into UniFi Network.
 
 Records can come from:
   * a pasted list (default when run in a terminal with no input given),
@@ -53,7 +53,7 @@ from collections import Counter, OrderedDict, defaultdict
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 APP = "unifi-bulk-import-dns-records"
 PROJECT_URL = "https://github.com/ehbush/unifi-bulk-import-dns-records"
 
@@ -67,20 +67,23 @@ OTHER_TYPES = {"MX", "TXT", "SRV", "NS", "PTR", "SOA", "CAA", "MX_RECORD", "TXT_
                "SRV_RECORD", "FORWARD_DOMAIN"}
 MAX_DOMAIN_LEN = 127          # UniFi schema limit
 MAX_TTL = 604800              # UniFi schema limit
+TTL_AUTO = 0                  # UniFi shows ttlSeconds=0 as "Auto" (its UI default)
 MAX_MEMBER_BYTES = 50 * 1024 * 1024
 MAX_CONSECUTIVE_NET_FAILURES = 3
 HOSTNAME_RE = re.compile(r"^(?=.{1,253}$)(?!-)[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?"
                          r"(?:\.(?!-)[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?)*$")
 
 # Exit codes
-EXIT_OK, EXIT_NO_RECORDS, EXIT_INPUT, EXIT_API, EXIT_PARTIAL, EXIT_CONFIG, EXIT_ABORT = 0, 1, 2, 3, 4, 5, 130
+EXIT_OK, EXIT_NO_RECORDS, EXIT_INPUT, EXIT_API, EXIT_PARTIAL, EXIT_CONFIG, EXIT_BACKUP, EXIT_ABORT = \
+    0, 1, 2, 3, 4, 5, 6, 130
+DEFAULT_BACKUP_DIR = "unifi-dns-backups"
 
 CONFIG_KEYS = ("UNIFI_URL", "UNIFI_API_KEY", "UNIFI_SITE", "UNIFI_INSECURE", "UNIFI_CA_FILE", "UNIFI_BASE_PATH")
 
 EXAMPLE_CSV = """\
 type,domain,value,ttl,enabled
 A,nas.home.lan,192.168.1.10,300,true
-A,printer.home.lan,192.168.1.11,,
+A,printer.home.lan,192.168.1.11,auto,
 AAAA,nas.home.lan,fd00::10,,
 CNAME,media.home.lan,nas.home.lan,3600,
 ,router.home.lan,192.168.1.1,,
@@ -113,6 +116,7 @@ ANSI_RE = re.compile(r"\033\[[0-9;]*m")
 VERBOSE = False
 NON_INTERACTIVE = False
 WRITES_DONE = 0  # successful writes so far, for an accurate message if the run is interrupted
+BACKUP_FILES: List[str] = []  # backup of the site's records taken this run, shown even if the run fails
 
 
 def vis_len(s: str) -> int:
@@ -182,6 +186,22 @@ def fmt_dur(seconds: float) -> str:
     return f"{int(h)}h {int(m)}m {s:.0f}s"
 
 
+def fmt_ttl(ttl: Optional[int]) -> str:
+    """How a TTL is shown: UniFi's 'Auto' is ttlSeconds=0."""
+    if ttl is None:
+        return "-"
+    return "auto" if ttl == TTL_AUTO else str(ttl)
+
+
+def parse_ttl_arg(value: str) -> int:
+    v = value.strip().lower()
+    if v == "auto":
+        return TTL_AUTO
+    if not v.isdigit() or not 0 <= int(v) <= MAX_TTL:
+        raise argparse.ArgumentTypeError(f"must be 'auto' or a number of seconds from 1 to {MAX_TTL}")
+    return int(v)
+
+
 def now_iso() -> str:
     return dt.datetime.now().astimezone().isoformat(timespec="milliseconds")
 
@@ -243,7 +263,7 @@ class Record:
     rtype: str                 # A | AAAA | CNAME
     domain: str                # normalised: lower-case, no trailing dot
     value: str                 # IP (normalised) or target hostname
-    ttl: Optional[int] = None  # explicit TTL from the input, else None (-> --ttl)
+    ttl: Optional[int] = None  # explicit TTL from the input (0 = auto), else None (-> --ttl)
     enabled: bool = True
     source: str = ""           # where it came from (file:line)
 
@@ -264,7 +284,7 @@ class Existing:
 
     def describe(self) -> str:
         en = "" if self.enabled else C.yellow(" [DISABLED]")
-        ttl = f" ttl={self.ttl}" if self.ttl is not None else ""
+        ttl = f" ttl={fmt_ttl(self.ttl)}" if self.ttl is not None else ""
         return f"{self.rtype:<6} {self.domain} → {self.value}{ttl}{en}"
 
 
@@ -506,8 +526,10 @@ def parse_records_text(text: str, origin: str, res: ParseResult) -> None:
                 res.invalid.append((src, f"enabled column must be true/false, got {cell('enabled')!r}"))
                 continue
             ttl = cell("ttl")
+            if ttl.lower() == "auto":
+                ttl = str(TTL_AUTO)
             if ttl and not ttl.isdigit():
-                res.invalid.append((src, f"TTL must be a whole number of seconds, got {ttl!r}"))
+                res.invalid.append((src, f"TTL must be 'auto' or a whole number of seconds, got {ttl!r}"))
                 continue
             rtype = cell("type").upper()
             if rtype and rtype not in TYPE_WORDS and rtype not in OTHER_TYPES:
@@ -1309,11 +1331,11 @@ def build_plan(records: List[Record], existing: List[Existing], resolver: Resolv
                 diffs.append("disabled on UniFi" if not e.enabled else "enabled on UniFi, disabled in import")
             want_ttl = r.ttl if r.ttl is not None else (default_ttl if compare_ttl else None)
             if want_ttl is not None and e.ttl is not None and e.ttl != want_ttl:
-                diffs.append(f"TTL {e.ttl}s on UniFi vs {want_ttl}s in import")
+                diffs.append(f"TTL {fmt_ttl(e.ttl)} on UniFi vs {fmt_ttl(want_ttl)} in import")
             if not diffs:
                 ops.append(Op(r, "unchanged", target=e, reason="already on UniFi, identical"))
                 continue
-            shown_ttl = want_ttl if want_ttl is not None else f"{default_ttl} (default)"
+            shown_ttl = fmt_ttl(want_ttl) if want_ttl is not None else f"{fmt_ttl(default_ttl)} (default)"
             d = resolver.decide("attr_diff", f"{domain} ({rtype}) exists but differs: " + "; ".join(diffs),
                                 [f"{r.rtype:<6} {r.domain} → {r.value} ttl={shown_ttl}"
                                  + ("" if r.enabled else " [DISABLED]")],
@@ -1448,6 +1470,58 @@ def execute(ops: List[Op], client: Optional[UniFiClient], site_id: str, default_
 
 
 # ════════════════════════════════════════════════════════════════════════════
+#  Backup of the site's existing records
+# ════════════════════════════════════════════════════════════════════════════
+
+def write_backup(directory: str, raw: List[dict], site: dict, api_base: str) -> List[str]:
+    """
+    Save the DNS policies exactly as the API returned them, before anything is changed:
+      *.json - the raw API objects plus run metadata (complete; every record type)
+      *.csv  - the same records in this tool's import format, so they can be re-imported
+    Returns the paths written. Raises OSError if they can't be written.
+    """
+    os.makedirs(directory, exist_ok=True)
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    site_slug = re.sub(r"[^A-Za-z0-9_-]+", "-", str(site.get("internalReference") or site.get("name") or "site")).strip("-")
+    base = os.path.join(directory, f"unifi-dns-backup_{site_slug or 'site'}_{stamp}")
+    n = 1
+    while os.path.exists(base + ".json") or os.path.exists(base + ".csv"):
+        n += 1
+        base = os.path.join(directory, f"unifi-dns-backup_{site_slug}_{stamp}-{n}")
+    json_path, csv_path = base + ".json", base + ".csv"
+
+    with open(json_path, "w", encoding="utf-8") as fh:
+        json.dump({"tool": APP, "version": __version__, "created_at": now_iso(), "api_base": api_base,
+                   "site": {k: site.get(k) for k in ("id", "name", "internalReference")},
+                   "count": len(raw), "policies": raw}, fh, indent=2)
+
+    with open(csv_path, "w", newline="", encoding="utf-8") as fh:
+        fh.write(f"# {APP} backup of site '{site.get('name')}' taken {now_iso()} ({len(raw)} records).\n"
+                 f"# Re-import with: unifi_bulk_import_dns.py -i {os.path.basename(csv_path)} --on-conflict overwrite\n"
+                 f"# Only A, AAAA and CNAME rows are imported; other types are kept here (and in full in the .json) for reference.\n")
+        w = csv.writer(fh)
+        w.writerow(["type", "domain", "value", "ttl", "enabled", "id"])
+        for p in raw:
+            if not isinstance(p, dict):
+                continue
+            e = to_existing(p)
+            w.writerow([e.rtype, e.domain, e.value,
+                        "" if e.ttl is None else fmt_ttl(e.ttl), "true" if e.enabled else "false", e.id])
+    return [json_path, csv_path]
+
+
+def show_backup() -> None:
+    if not BACKUP_FILES:
+        return
+    log(C.bold("  Backup of the records that were on UniFi before this run:"))
+    for f in BACKUP_FILES:
+        log(f"    • {f}")
+    csv_file = next((f for f in BACKUP_FILES if f.endswith(".csv")), None)
+    if csv_file:
+        log(C.dim(f"    To put changed records back: unifi_bulk_import_dns.py -i {csv_file} --on-conflict overwrite"))
+
+
+# ════════════════════════════════════════════════════════════════════════════
 #  Reporting
 # ════════════════════════════════════════════════════════════════════════════
 
@@ -1479,13 +1553,14 @@ def report(args, settings: Settings, parse: ParseResult, existing_all: List[Exis
     rows += [["Mode", "DRY RUN - nothing was changed" if args.dry_run else "LIVE"],
              ["Conflict handling", args.on_conflict +
               (f"  ({resolver.prompts} question(s) answered)" if resolver.prompts else "")],
-             ["Default TTL", f"{args.ttl} s"],
+             ["Default TTL", "auto (UniFi decides; sent as 0)" if args.ttl == TTL_AUTO else f"{args.ttl} s"],
              ["UniFi API", client.base],
              ["UniFi site", f"{site.get('name', '?')}  ({site.get('id', '?')})"],
              ["API key", f"{mask(settings.api_key)}  (from {settings.sources.get('api_key', '?')})"],
              ["TLS", "not used (plain http://)" if client.base.lower().startswith("http://") else
               "verification OFF (--insecure)" if settings.insecure else
               (f"verified with {settings.ca_file}" if settings.ca_file else "verified")]]
+    rows.append(["Backup", ", ".join(BACKUP_FILES) if BACKUP_FILES else "not taken (--no-backup)"])
     if abort_reason:
         rows.append(["Aborted", C.red(abort_reason)])
     table(["Item", "Value"], rows)
@@ -1578,7 +1653,7 @@ def report(args, settings: Settings, parse: ParseResult, existing_all: List[Exis
         r = o.record
         ttl = r.ttl if r.ttl is not None else args.ttl
         ts = o.finished_at[11:23] if o.finished_at and o.outcome not in ("unchanged", "skipped", "aborted") else "-"
-        rows.append([i, OUTCOME_COLOR.get(o.outcome, str)(o.outcome), r.rtype, r.domain, r.value, ttl,
+        rows.append([i, OUTCOME_COLOR.get(o.outcome, str)(o.outcome), r.rtype, r.domain, r.value, fmt_ttl(ttl),
                      "yes" if r.enabled else "no", ts, f"{o.api_ms:.0f}" if o.api_ms else "-",
                      o.error or o.reason])
     table(["#", "Outcome", "Type", "Hostname", "Value", "TTL", "On", "Time", "API ms", "Notes"],
@@ -1623,11 +1698,13 @@ def report(args, settings: Settings, parse: ParseResult, existing_all: List[Exis
     log("  " + (C.red(msg) if bad else C.green(msg)))
     if not args.dry_run and (outc["created"] + outc["updated"] + outc["replaced"]):
         log(C.dim("  Running the same import again should now report every record as unchanged."))
+    show_backup()
 
     return {
         "tool": APP, "version": __version__, "started_at": started_at, "finished_at": ended_at,
         "duration_seconds": round(total, 3), "phases_seconds": {k: round(v, 3) for k, v in phases.items()},
         "dry_run": args.dry_run, "aborted": abort_reason, "site": site, "api_base": client.base,
+        "backup_files": list(BACKUP_FILES), "default_ttl": args.ttl,
         "input": {"source": parse.origin, "format": parse.fmt, "records": len(parse.records),
                   "by_type": dict(by_type), "duplicates": parse.duplicates,
                   "invalid": [{"source": s, "reason": w} for s, w in parse.invalid],
@@ -1715,7 +1792,7 @@ def run_setup(args) -> int:
 
 def parse_args(argv=None):
     p = argparse.ArgumentParser(
-        prog="unifi_import_dns.py",
+        prog="unifi_bulk_import_dns.py",
         description="Bulk-import local DNS records (A, AAAA, CNAME) into UniFi Network, "
                     "from a pasted list, a CSV/text file, or a Pi-hole backup.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1761,8 +1838,9 @@ docs: {PROJECT_URL}""")
     con.add_argument("--delay", type=float, default=0.0, help="pause between API calls, seconds (default 0)")
 
     beh = p.add_argument_group("import behaviour")
-    beh.add_argument("--ttl", type=int, default=300,
-                     help=f"TTL for records that don't specify one (default 300, max {MAX_TTL})")
+    beh.add_argument("--ttl", type=parse_ttl_arg, default=TTL_AUTO, metavar="auto|SECONDS",
+                     help=f"TTL for records that don't specify one: 'auto' (UniFi's default, the default "
+                          f"here) or seconds up to {MAX_TTL}")
     beh.add_argument("--compare-ttl", action="store_true",
                      help="treat a TTL different from --ttl as a conflict (default: only explicit TTLs)")
     beh.add_argument("--on-conflict", choices=["prompt", "skip", "overwrite", "add"], default="prompt",
@@ -1778,6 +1856,10 @@ docs: {PROJECT_URL}""")
                      help="just parse the input and list the records (no UniFi connection)")
 
     out = p.add_argument_group("output")
+    out.add_argument("--backup-dir", metavar="DIR", default=DEFAULT_BACKUP_DIR,
+                     help=f"where to save the backup of UniFi's existing records (default ./{DEFAULT_BACKUP_DIR})")
+    out.add_argument("--no-backup", action="store_true",
+                     help="don't save a backup of the existing records before importing")
     out.add_argument("--report-json", metavar="FILE", help="save the full report as JSON")
     out.add_argument("--report-csv", metavar="FILE", help="save per-record results as CSV")
     out.add_argument("--no-color", action="store_true", help="disable coloured output")
@@ -1785,8 +1867,6 @@ docs: {PROJECT_URL}""")
     out.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
 
     a = p.parse_args(argv)
-    if not 0 <= a.ttl <= MAX_TTL:
-        p.error(f"--ttl must be between 0 and {MAX_TTL}")
     if a.timeout <= 0:
         p.error("--timeout must be greater than 0")
     if a.retries < 0 or a.delay < 0:
@@ -1817,6 +1897,7 @@ def main(argv=None) -> int:
     if args.setup:
         return run_setup(args)
 
+    BACKUP_FILES.clear()
     t_start = time.perf_counter()
     started_at = now_iso()
     phases: Dict[str, float] = OrderedDict()
@@ -1857,7 +1938,7 @@ def main(argv=None) -> int:
         warn(f"{len(parse.unsupported)} unsupported entries ignored (listed in the report)")
     if args.parse_only:
         table(["Type", "Hostname", "Value", "TTL", "Enabled", "Source"],
-              [[r.rtype, r.domain, r.value, r.ttl if r.ttl is not None else "-",
+              [[r.rtype, r.domain, r.value, fmt_ttl(r.ttl),
                 "yes" if r.enabled else "no", r.source] for r in parse.records])
         return EXIT_OK if parse.records else EXIT_NO_RECORDS
     if not parse.records:
@@ -1890,6 +1971,15 @@ def main(argv=None) -> int:
         return EXIT_API
     existing_all = [to_existing(p) for p in raw if isinstance(p, dict)]
     existing = [e for e in existing_all if e.domain]
+    if not args.no_backup:
+        try:
+            BACKUP_FILES.extend(write_backup(args.backup_dir, raw, site, client.base))
+        except OSError as e:
+            err(f"Couldn't save the backup of the existing records to {args.backup_dir}: {e.strerror or e}",
+                "Nothing has been changed. Choose a writable folder with --backup-dir DIR,\n"
+                "or skip the backup with --no-backup.")
+            return EXIT_BACKUP
+        log(f"  Backup: {len(raw)} existing records saved to {BACKUP_FILES[0]} (+ .csv)")
     phases["read UniFi"] = time.perf_counter() - t
     log(f"  {len(existing_all)} DNS records on UniFi now"
         + (": " + ", ".join(f"{v} {k}" for k, v in sorted(Counter(e.rtype for e in existing_all).items()))
@@ -1971,6 +2061,9 @@ def entrypoint() -> None:
         else:
             msg = "\n  Stopped by user - nothing was changed on UniFi."
         print(C.yellow(msg), file=sys.stderr)
+        if BACKUP_FILES:
+            print(C.yellow("  Backup of the records as they were before this run: " + ", ".join(BACKUP_FILES)),
+                  file=sys.stderr)
         sys.exit(EXIT_ABORT)
     except BrokenPipeError:
         sys.exit(EXIT_OK)

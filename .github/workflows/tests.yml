@@ -21,11 +21,11 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Compile
-        run: python -m py_compile unifi_import_dns.py tests/*.py
+        run: python -m py_compile unifi_bulk_import_dns.py tests/*.py
       - name: Unit and end-to-end tests
         run: python -m unittest discover -s tests -v
       - name: Smoke-test the examples
         run: |
-          python unifi_import_dns.py -i examples/records.csv --parse-only --non-interactive
-          python unifi_import_dns.py -i examples/records.txt --parse-only --non-interactive
-          python unifi_import_dns.py --template | python unifi_import_dns.py --parse-only --non-interactive
+          python unifi_bulk_import_dns.py -i examples/records.csv --parse-only --non-interactive
+          python unifi_bulk_import_dns.py -i examples/records.txt --parse-only --non-interactive
+          python unifi_bulk_import_dns.py --template | python unifi_bulk_import_dns.py --parse-only --non-interactive

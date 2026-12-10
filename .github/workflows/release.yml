@@ -1,0 +1,37 @@
+name: Release
+
+# Push a version tag (e.g. v1.1.0) to publish a GitHub release whose notes come
+# from that version's section of CHANGELOG.md, with the script attached.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run tests
+        run: python -m unittest discover -s tests
+      - name: Check the tag matches the script version
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          ver="$(python unifi_bulk_import_dns.py --version | awk '{print $2}')"
+          if [ "$tag" != "$ver" ]; then echo "Tag $GITHUB_REF_NAME doesn't match script version $ver"; exit 1; fi
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          awk -v v="$ver" '$0 ~ "^## \\[" v "\\]" {f=1; next} /^## \[/ {f=0} f' CHANGELOG.md > notes.md
+          test -s notes.md || { echo "No CHANGELOG.md section for $ver"; exit 1; }
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" unifi_bulk_import_dns.py \
+            --title "$GITHUB_REF_NAME" --notes-file notes.md --verify-tag

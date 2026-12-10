@@ -3,9 +3,21 @@
 All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-09
+
+### Added
+- **Automatic backup before every import.** The site's existing DNS records are saved, exactly as the API returned them, to `unifi-dns-backups/` as a complete JSON file and a re-importable CSV before any question is asked or anything is written. The backup is taken on dry runs and failed runs too, and its location is shown at the end of every run (also after Ctrl-C). Re-importing the CSV with `--on-conflict overwrite` undoes an import's changes. New options: `--backup-dir`, `--no-backup`. New exit code `6` when the backup can't be written (nothing is changed in that case).
+- `ttl` values in CSV files and `--ttl` accept `auto`.
+- Release workflow: pushing a `v*` tag publishes a GitHub release with notes from this changelog and the script attached.
+
+### Changed
+- **Default TTL is now "auto"** (sent to UniFi as `0`), matching UniFi's own default for records added by hand. Use `--ttl 300` (or any number of seconds) for a fixed TTL. TTLs of `0` are shown as `auto`.
+- **Renamed** the script to `unifi_bulk_import_dns.py` and the user config folder to `~/.config/unifi-bulk-import-dns-records/`, matching the repository name.
+- Shorter README: reference material (all options, exit codes, error list, sample output) moved into collapsible sections.
+
 ## [1.0.0] - 2026-12-09
 
-First public release.
+Initial version (not tagged as a release).
 
 ### Added
 - Bulk import of A, AAAA and CNAME records into UniFi Network through the official Integration API (DNS policies).

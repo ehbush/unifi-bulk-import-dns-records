@@ -1,5 +1,5 @@
 type,domain,value,ttl,enabled,comment
-A,nas.home.lan,192.168.1.10,300,true,Synology
+A,nas.home.lan,192.168.1.10,,true,Synology
 AAAA,nas.home.lan,fd00::10,,,
 A,printer.home.lan,192.168.1.11,,,
 A,hass.home.lan,192.168.1.21,,,Home Assistant
