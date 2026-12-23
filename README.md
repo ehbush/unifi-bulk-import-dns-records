@@ -15,7 +15,7 @@
 
 `unifi_bulk_import_dns.py` is a single-file tool that adds **A**, **AAAA** and **CNAME** records to a UniFi site's local DNS, using the official [UniFi Network API](https://developer.ui.com/network/). Use it to move a Pi-hole's local DNS, a spreadsheet of devices, or a hosts file into UniFi in one go.
 
-- 🔍 **Checks first:** reads the records already on UniFi and works out what's new, identical or different.
+- 🔍 **Checks first:** reads the records already on UniFi, including those set on client devices, and works out what's new, identical or different.
 - 🤝 **Asks about differences:** for each conflict you choose skip, overwrite or add alongside. Nothing is deleted unless you choose to.
 - 💾 **Backs up first:** saves the site's existing records before changing anything, so an import can be undone.
 - 📊 **Reports everything:** per-record results, timings and totals per type and domain, with JSON/CSV export.
@@ -147,16 +147,30 @@ Export a backup in Pi-hole (**Settings › Teleporter › Export**), then run `.
 | Same name and type, **different value** | You choose: skip / overwrite / add alongside (two A records = round-robin) |
 | Same value, but **disabled**, or a different TTL you specified | You choose: skip / overwrite |
 | **CNAME vs A/AAAA** on one name | You choose: skip / overwrite (deletes the old record, then creates the new one) |
+| Name is **set on a client device** | Same address: **unchanged**. Anything else: **skipped**, naming the client. See [below](#records-set-on-client-devices) |
 | Records on UniFi that aren't in your input | Never touched |
 
 At a question, answer `s`, `o` or `a` for this record. Upper-case (`S`/`O`/`A`) applies the answer to all remaining conflicts of that kind, `!s`/`!o`/`!a` applies it to every remaining conflict, and `q` quits; nothing has been written at that point. For unattended runs, set the answer up front with `--on-conflict skip|overwrite|add` and confirm with `--yes`.
+
+### Records set on client devices
+
+UniFi keeps local DNS records in two places. Its DNS list shows both, but the official API only returns the first:
+
+| | Where you set it | This tool |
+|---|---|---|
+| **Standalone record** | UniFi's DNS records list, or the API | Reads and writes |
+| **Client record** | A client's settings: *Fixed IP Address* › *Local DNS Record* | Reads only |
+
+If your input has a name that's already set on a client, a second record would contradict it, so the import skips it whatever `--on-conflict` says. Change it in that client's settings, or switch off its *Local DNS Record* and import again. An AAAA record for a client's IPv4 name is fine and is created as usual.
+
+Client records are read from an older UniFi API that Ubiquiti doesn't document, using the same API key. If that fails, you get a warning, the report says `NOT CHECKED`, and the import continues without this check.
 
 ## Backups & undo
 
 Before anything is asked or written, the script saves the site's current records to `unifi-dns-backups/`:
 
-- a **`.json`** file with exactly what the API returned (every record type)
-- a **`.csv`** file in this tool's import format
+- a **`.json`** file with exactly what the DNS API returned (every record type), plus a list of the records set on clients
+- a **`.csv`** file in this tool's import format (standalone records only, since the import never changes client records)
 
 A backup is taken on every run, including dry runs and runs that fail or are stopped. Its location is shown at the end, whatever the outcome. If it can't be saved, the script stops before changing anything. Use `--backup-dir` or `--no-backup` to change this.
 
@@ -313,6 +327,8 @@ Every error is printed with a hint (`→ …`) explaining what to do. Add `-v` t
 | `expected JSON … got text/html` | The URL reaches a web page (often a login page), not the API |
 | `site 'x' not found` | Use one of the sites listed under the error |
 | `missing UniFi URL and API key` | Run `--setup`, or set `UNIFI_URL` / `UNIFI_API_KEY` |
+| `DNS records set on client devices couldn't be read` | The import still works, but can't spot names used by clients. Compare with UniFi's DNS list first; the reason is in the message |
+| `skipped because the name is set on a client device` | Change it in that client's settings in UniFi ([why](#records-set-on-client-devices)) |
 | `Couldn't save the backup` | Pick a writable `--backup-dir`, or use `--no-backup` |
 | `HTTP 400: …` on one record | UniFi rejected that record (reason shown); the rest continue |
 | `stopped after 3 … failures in a row` | The console went away; fix it and rerun, since finished records show as unchanged |
@@ -320,6 +336,12 @@ Every error is printed with a hint (`→ …`) explaining what to do. Add `-v` t
 </details>
 
 ## FAQ
+
+<details>
+<summary><b>Why did an older version count fewer records than UniFi shows?</b></summary>
+
+Before 1.2.0, records set on client devices weren't read, so they were missing from the count and the backup, and their names were treated as new. Update to 1.2.0 or later.
+</details>
 
 <details>
 <summary><b>Will it change or delete records I didn't ask about?</b></summary>

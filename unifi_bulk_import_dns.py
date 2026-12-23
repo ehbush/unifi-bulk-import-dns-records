@@ -10,7 +10,8 @@ Records can come from:
 The script reads the DNS records already on the UniFi site, works out what is
 new, identical or different, asks you what to do about differences, shows the
 plan, writes it through the official UniFi Network Integration API, and ends
-with a detailed report.
+with a detailed report. Records set on client devices ("Local DNS Record") are
+read too, to spot names already in use, but are never changed.
 
 Credentials are looked up in this order (first match wins):
   1. command-line flags        --url, --site, --api-key-file (--api-key works but is discouraged)
@@ -53,7 +54,7 @@ from collections import Counter, OrderedDict, defaultdict
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 APP = "unifi-bulk-import-dns-records"
 PROJECT_URL = "https://github.com/ehbush/unifi-bulk-import-dns-records"
 
@@ -77,6 +78,8 @@ HOSTNAME_RE = re.compile(r"^(?=.{1,253}$)(?!-)[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-
 EXIT_OK, EXIT_NO_RECORDS, EXIT_INPUT, EXIT_API, EXIT_PARTIAL, EXIT_CONFIG, EXIT_BACKUP, EXIT_ABORT = \
     0, 1, 2, 3, 4, 5, 6, 130
 DEFAULT_BACKUP_DIR = "unifi-dns-backups"
+CLIENTS_NOT_CHECKED = ("DNS records set on client devices couldn't be read, so names already used by a "
+                       "client aren't detected. Compare with the DNS list in UniFi before importing.")
 
 CONFIG_KEYS = ("UNIFI_URL", "UNIFI_API_KEY", "UNIFI_SITE", "UNIFI_INSECURE", "UNIFI_CA_FILE", "UNIFI_BASE_PATH")
 
@@ -281,6 +284,7 @@ class Existing:
     ttl: Optional[int]
     enabled: bool
     raw: dict
+    client: str = ""           # set if this is a client device's "Local DNS Record" (read-only here)
 
     def describe(self) -> str:
         en = "" if self.enabled else C.yellow(" [DISABLED]")
@@ -296,7 +300,7 @@ class Op:
     reason: str = ""
     target: Optional[Existing] = None  # existing policy to PUT (update)
     delete: List[Existing] = field(default_factory=list)  # policies to DELETE first (replace)
-    conflict: str = ""                 # '', value_diff, attr_diff, type_clash
+    conflict: str = ""                 # '', value_diff, attr_diff, type_clash, client_managed
     outcome: str = ""                  # created/updated/replaced/unchanged/skipped/failed/aborted/dry-run
     started_at: str = ""
     finished_at: str = ""
@@ -1074,8 +1078,9 @@ class UniFiClient:
         self.calls: List[Tuple[str, str, int, float]] = []  # (method, path, status, seconds)
 
     def request(self, method: str, path: str, body: Optional[dict] = None,
-                query: Optional[dict] = None, phase: str = "") -> Tuple[Optional[object], float]:
-        url = self.base + path
+                query: Optional[dict] = None, phase: str = "",
+                base: Optional[str] = None) -> Tuple[Optional[object], float]:
+        url = (self.base if base is None else base) + path
         if query:
             url += "?" + urllib.parse.urlencode(query)
         data = json.dumps(body).encode() if body is not None else None
@@ -1168,6 +1173,20 @@ class UniFiClient:
     def dns_policies(self, site_id: str) -> List[dict]:
         return self.paged(f"/v1/sites/{site_id}/dns/policies", "dns")
 
+    def clients(self, site_ref: str) -> List[dict]:
+        """
+        Every client device known to the site, from the older (undocumented) Network API. Only used
+        to read "Local DNS Record" settings, which the official API's DNS policies leave out.
+        """
+        root, found, _ = self.base.rstrip("/").rpartition("/integration")
+        if not found:
+            raise ApiError(0, "can't work out the client API's address from this --base-path")
+        path = f"/api/s/{urllib.parse.quote(site_ref, safe='')}/rest/user"
+        page, _ = self.request("GET", path, phase="clients", base=root)
+        if not isinstance(page, dict) or not isinstance(page.get("data"), list):
+            raise ApiError(200, f"unexpected response shape from {path}")
+        return page["data"]
+
     def create(self, site_id: str, body: dict):
         return self.request("POST", f"/v1/sites/{site_id}/dns/policies", body, phase="write")
 
@@ -1205,6 +1224,32 @@ def to_existing(p: dict) -> Existing:
                  or p.get("serverDomain") or "")
     return Existing(id=str(p.get("id", "")), rtype=rtype, domain=norm_domain(p.get("domain", "") or ""),
                     value=value, ttl=p.get("ttlSeconds"), enabled=bool(p.get("enabled", True)), raw=p)
+
+
+def client_to_existing(c: dict) -> Optional[Existing]:
+    """A client device's "Local DNS Record" as an Existing, or None if it has none switched on."""
+    domain = norm_domain(c.get("local_dns_record") or "")
+    if not domain or not c.get("local_dns_record_enabled"):
+        return None
+    ips = [c.get("fixed_ip"), c.get("last_ip")]
+    if not c.get("use_fixedip"):
+        ips.reverse()
+    ip = as_ip(next((i for i in ips if i), ""))
+    name = str(c.get("name") or c.get("hostname") or c.get("mac") or "unnamed client")
+    return Existing(id="", rtype="AAAA" if ip and ip.version == 6 else "A", domain=domain,
+                    value=str(ip) if ip else "", ttl=None, enabled=True, raw=c, client=name)
+
+
+def read_client_records(client: "UniFiClient", site: dict) -> Tuple[List[Existing], str]:
+    """
+    DNS records set on client devices. Returns (records, problem). The import can go on without
+    them, so a failure is described in `problem` instead of being raised.
+    """
+    try:
+        found = client.clients(str(site.get("internalReference") or "default"))
+    except ApiError as e:
+        return [], str(e)
+    return [e for e in (client_to_existing(c) for c in found if isinstance(c, dict)) if e], ""
 
 
 def policy_body(r: Record, default_ttl: int) -> dict:
@@ -1298,7 +1343,28 @@ def build_plan(records: List[Record], existing: List[Existing], resolver: Resolv
 
     ops: List[Op] = []
     for (domain, rtype), recs in groups.items():
-        on_unifi = by_domain.get(domain, [])
+        on_unifi = [e for e in by_domain.get(domain, []) if not e.client]
+
+        # Names set on a client device can't be changed through the DNS API, and a second record
+        # for the name would contradict the client's. So these are reported, never written.
+        managed = [e for e in by_domain.get(domain, [])
+                   if e.client and (e.rtype == rtype or rtype == "CNAME")]
+        if managed:
+            standalone = {e.value for e in on_unifi if e.rtype == rtype}
+            where = ", ".join(f"client '{e.client}' ({e.value or 'IP unknown'})" for e in managed)
+            rest = []
+            for r in recs:
+                if r.value in standalone:
+                    rest.append(r)
+                elif r.enabled and any(e.rtype == rtype and e.value == r.value for e in managed):
+                    ops.append(Op(r, "unchanged", reason=f"already on UniFi, set on {where}"))
+                else:
+                    ops.append(Op(r, "skip", conflict="client_managed",
+                                  reason=f"set on {where}; change it in that client's settings"))
+            recs = rest
+            if not recs:
+                continue
+
         same = [e for e in on_unifi if e.rtype == rtype]
         clash = [e for e in on_unifi
                  if e.rtype != rtype and e.rtype in RECORD_TYPES and (rtype == "CNAME" or e.rtype == "CNAME")]
@@ -1473,11 +1539,15 @@ def execute(ops: List[Op], client: Optional[UniFiClient], site_id: str, default_
 #  Backup of the site's existing records
 # ════════════════════════════════════════════════════════════════════════════
 
-def write_backup(directory: str, raw: List[dict], site: dict, api_base: str) -> List[str]:
+def write_backup(directory: str, raw: List[dict], site: dict, api_base: str,
+                 client_records: Optional[List[Existing]] = None) -> List[str]:
     """
     Save the DNS policies exactly as the API returned them, before anything is changed:
       *.json - the raw API objects plus run metadata (complete; every record type)
       *.csv  - the same records in this tool's import format, so they can be re-imported
+    Records set on client devices go in the .json only, for reference: this tool never changes
+    them, and re-importing them would turn them into separate records. client_records is None if
+    they couldn't be read.
     Returns the paths written. Raises OSError if they can't be written.
     """
     os.makedirs(directory, exist_ok=True)
@@ -1493,7 +1563,10 @@ def write_backup(directory: str, raw: List[dict], site: dict, api_base: str) -> 
     with open(json_path, "w", encoding="utf-8") as fh:
         json.dump({"tool": APP, "version": __version__, "created_at": now_iso(), "api_base": api_base,
                    "site": {k: site.get(k) for k in ("id", "name", "internalReference")},
-                   "count": len(raw), "policies": raw}, fh, indent=2)
+                   "count": len(raw), "policies": raw,
+                   "client_records": None if client_records is None else [
+                       {"client": e.client, "mac": e.raw.get("mac"), "domain": e.domain, "value": e.value}
+                       for e in client_records]}, fh, indent=2)
 
     with open(csv_path, "w", newline="", encoding="utf-8") as fh:
         fh.write(f"# {APP} backup of site '{site.get('name')}' taken {now_iso()} ({len(raw)} records).\n"
@@ -1541,10 +1614,12 @@ OUTCOME_COLOR = {"created": C.green, "updated": C.cyan, "replaced": C.magenta, "
 
 def report(args, settings: Settings, parse: ParseResult, existing_all: List[Existing], ops: List[Op],
            client: UniFiClient, site: dict, phases: Dict[str, float], t_start: float,
-           started_at: str, resolver: Resolver, abort_reason: Optional[str]) -> dict:
+           started_at: str, resolver: Resolver, abort_reason: Optional[str],
+           client_problem: str = "") -> dict:
     total = time.perf_counter() - t_start
     ended_at = now_iso()
     outc = Counter(o.outcome for o in ops)
+    on_clients = sum(1 for e in existing_all if e.client)
 
     heading("RUN SUMMARY")
     rows = [["Started", started_at], ["Finished", ended_at], ["Total duration", fmt_dur(total)]]
@@ -1560,6 +1635,8 @@ def report(args, settings: Settings, parse: ParseResult, existing_all: List[Exis
              ["TLS", "not used (plain http://)" if client.base.lower().startswith("http://") else
               "verification OFF (--insecure)" if settings.insecure else
               (f"verified with {settings.ca_file}" if settings.ca_file else "verified")]]
+    rows.append(["Records set on clients", C.yellow(f"NOT CHECKED ({client_problem})") if client_problem
+                 else f"{on_clients} found"])
     rows.append(["Backup", ", ".join(BACKUP_FILES) if BACKUP_FILES else "not taken (--no-backup)"])
     if abort_reason:
         rows.append(["Aborted", C.red(abort_reason)])
@@ -1596,7 +1673,8 @@ def report(args, settings: Settings, parse: ParseResult, existing_all: List[Exis
 
     heading("UNIFI BEFORE IMPORT")
     ex_type = Counter(e.rtype for e in existing_all)
-    table(["Record type", "Count"], [[t, n] for t, n in sorted(ex_type.items())] + [["TOTAL", len(existing_all)]], "lr")
+    table(["Record type", "Count"], [[t, n] for t, n in sorted(ex_type.items())] + [["TOTAL", len(existing_all)]]
+          + ([["  of which set on clients", on_clients]] if on_clients else []), "lr")
 
     heading("RESULTS BY OUTCOME")
     rows = [[OUTCOME_COLOR[k](k), outc[k], f"{outc[k] / len(ops) * 100:.1f}%"] for k in OUTCOMES if outc.get(k)]
@@ -1606,7 +1684,8 @@ def report(args, settings: Settings, parse: ParseResult, existing_all: List[Exis
     if conf:
         log(C.bold("\n  Conflicts found:"))
         names = {"value_diff": "different IP / target", "attr_diff": "same value, enabled state or TTL differs",
-                 "type_clash": "CNAME vs A/AAAA on the same name"}
+                 "type_clash": "CNAME vs A/AAAA on the same name",
+                 "client_managed": "name is set on a client device"}
         for k, n in conf.items():
             res = Counter(o.outcome for o in ops if o.conflict == k)
             log(f"    • {names.get(k, k)}: {n}  →  " + ", ".join(f"{a} {b}" for a, b in res.items()))
@@ -1698,6 +1777,8 @@ def report(args, settings: Settings, parse: ParseResult, existing_all: List[Exis
     log("  " + (C.red(msg) if bad else C.green(msg)))
     if not args.dry_run and (outc["created"] + outc["updated"] + outc["replaced"]):
         log(C.dim("  Running the same import again should now report every record as unchanged."))
+    if client_problem:
+        warn(CLIENTS_NOT_CHECKED)
     show_backup()
 
     return {
@@ -1709,7 +1790,9 @@ def report(args, settings: Settings, parse: ParseResult, existing_all: List[Exis
                   "by_type": dict(by_type), "duplicates": parse.duplicates,
                   "invalid": [{"source": s, "reason": w} for s, w in parse.invalid],
                   "unsupported": [{"source": s, "line": l} for s, l in parse.unsupported]},
-        "unifi_before": dict(ex_type), "outcomes": {k: v for k, v in outc.items()},
+        "unifi_before": dict(ex_type),
+        "unifi_before_on_clients": None if client_problem else on_clients,
+        "client_records_problem": client_problem, "outcomes": {k: v for k, v in outc.items()},
         "per_tld": tld_stats, "per_parent_domain": zone_stats,
         "api": {"calls": len(calls), "total_ms": round(sum(lat), 1),
                 "median_ms": round(statistics.median(lat), 1) if lat else None},
@@ -1773,12 +1856,17 @@ def run_setup(args) -> int:
     try:
         client, site_obj = connect(s, args)
         policies = client.dns_policies(site_obj["id"])
+        on_clients, problem = read_client_records(client, site_obj)
     except (ApiError, ConfigError) as e:
         err(f"Connection test failed: {e}", getattr(e, "hint", ""))
         if not ask_yes_no("  Save these settings anyway?", default=False):
             return EXIT_API
     else:
-        log(C.green(f"  ✓ Connected to site '{site_obj.get('name')}' - {len(policies)} DNS records there now."))
+        log(C.green(f"  ✓ Connected to site '{site_obj.get('name')}' - "
+                    f"{len(policies) + len(on_clients)} DNS records there now"
+                    + (f" ({len(on_clients)} set on clients)." if on_clients else ".")))
+        if problem:
+            warn(f"{CLIENTS_NOT_CHECKED} ({problem})")
     write_env_file(path, {"UNIFI_URL": url, "UNIFI_API_KEY": key, "UNIFI_SITE": site,
                           "UNIFI_INSECURE": "true" if insecure else "false"})
     log(C.green(f"  ✓ Saved to {path} (readable only by you)."))
@@ -1969,11 +2057,15 @@ def main(argv=None) -> int:
             hint = f"The key came from {src}.\n" + hint
         err(f"UniFi API error: {e}", hint)
         return EXIT_API
-    existing_all = [to_existing(p) for p in raw if isinstance(p, dict)]
+    on_clients, client_problem = read_client_records(client, site)
+    if client_problem:
+        warn(f"{CLIENTS_NOT_CHECKED} ({client_problem})")
+    existing_all = [to_existing(p) for p in raw if isinstance(p, dict)] + on_clients
     existing = [e for e in existing_all if e.domain]
     if not args.no_backup:
         try:
-            BACKUP_FILES.extend(write_backup(args.backup_dir, raw, site, client.base))
+            BACKUP_FILES.extend(write_backup(args.backup_dir, raw, site, client.base,
+                                             None if client_problem else on_clients))
         except OSError as e:
             err(f"Couldn't save the backup of the existing records to {args.backup_dir}: {e.strerror or e}",
                 "Nothing has been changed. Choose a writable folder with --backup-dir DIR,\n"
@@ -1983,7 +2075,8 @@ def main(argv=None) -> int:
     phases["read UniFi"] = time.perf_counter() - t
     log(f"  {len(existing_all)} DNS records on UniFi now"
         + (": " + ", ".join(f"{v} {k}" for k, v in sorted(Counter(e.rtype for e in existing_all).items()))
-           if existing_all else ""))
+           if existing_all else "")
+        + (f"; {len(on_clients)} of them set on clients" if on_clients else ""))
 
     if settings.prompted and can_prompt():
         path = args.config or user_config_path()
@@ -2006,6 +2099,13 @@ def main(argv=None) -> int:
            [C.dim("unchanged (already identical)"), pc["unchanged"]],
            [C.yellow("skip"), pc["skip"]]], "lr")
     writes = pc["create"] + pc["update"] + pc["replace"]
+    held = [o for o in ops if o.conflict == "client_managed"]
+    if held:
+        warn(f"{len(held)} record(s) skipped because the name is set on a client device in UniFi:")
+        for o in held[:10]:
+            log(f"      {o.record.rtype:<5} {o.record.domain} → {o.record.value}  {C.dim(o.reason)}")
+        if len(held) > 10:
+            log(C.dim(f"      … and {len(held) - 10} more (all listed in the report)"))
 
     # ── 4. Apply ──────────────────────────────────────────────────────────
     heading("4/5  Applying changes" + (" (DRY RUN)" if args.dry_run else ""))
@@ -2023,7 +2123,8 @@ def main(argv=None) -> int:
             err("Not writing: there's no terminal to confirm on.", "Add --yes to write without confirmation.")
             args.dry_run = True
     if not writes:
-        log("  Nothing to write - UniFi already has every imported record.")
+        log("  Nothing to write - " + ("the records that differ were skipped." if pc["skip"]
+                                       else "UniFi already has every imported record."))
     t = time.perf_counter()
     abort_reason = execute(ops, client, site["id"], args.ttl, args.dry_run)
     phases["apply changes"] = time.perf_counter() - t
@@ -2031,7 +2132,7 @@ def main(argv=None) -> int:
     # ── 5. Report ─────────────────────────────────────────────────────────
     heading("5/5  Report")
     data = report(args, settings, parse, existing_all, ops, client, site, phases, t_start, started_at,
-                  resolver, abort_reason)
+                  resolver, abort_reason, client_problem)
     for path, kind in ((args.report_json, "json"), (args.report_csv, "csv")):
         if not path:
             continue
