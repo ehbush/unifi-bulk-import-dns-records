@@ -418,6 +418,109 @@ class E2E(unittest.TestCase):
         self.assertEqual(sorted(p["ipv4Address"] for p in self.mock.by_domain("printer.home.lan")),
                          ["192.168.1.11", "192.168.1.99"])
 
+    # ── DNS records set on client devices ──
+
+    def add_clients(self):
+        self.mock.add_client("Hypervisor", "proxmox.home.lan", "10.3.0.11")
+        self.mock.add_client("Chat box", "chat.home.lan", "10.3.3.3")
+        self.mock.add_client("No DNS record")
+        self.mock.add_client("Switched off", "off.home.lan", "10.3.0.12", enabled=False)
+
+    def test_client_records_are_counted(self):
+        """2 standalone + 14 on clients: UniFi's own list shows 16, so must we."""
+        self.mock.store.clear()
+        self.mock.add("A_RECORD", "one.home.lan", ipv4Address="10.1.0.3", ttlSeconds=0)
+        self.mock.add("A_RECORD", "two.home.lan", ipv4Address="10.3.0.10", ttlSeconds=0)
+        for n in range(14):
+            self.mock.add_client(f"client {n}", f"c{n}.home.lan", f"10.2.0.{n + 1}")
+        code, out = self.run_tool("--dry-run", stdin="10.9.9.9 new.home.lan\n")
+        self.assertEqual(code, 0, out)
+        self.assertIn("16 DNS records on UniFi now: 16 A; 14 of them set on clients", out)
+        self.assertRegex(out, r"Records set on clients +14 found")
+
+    def test_client_records_are_never_written(self):
+        self.add_clients()
+        clients_before = json.dumps(self.mock.clients)
+        text = ("10.3.0.11 proxmox.home.lan\n"          # same address: nothing to do
+                "10.3.3.99 chat.home.lan\n"             # different address
+                "10.3.0.99 off.home.lan\n"              # client's record is switched off: free to use
+                "fd00::3 chat.home.lan\n")              # another record type doesn't clash
+        for mode in ("overwrite", "add", "skip"):
+            rep = os.path.join(self.tmp, mode + ".json")
+            code, out = self.run_tool("--yes", "--on-conflict", mode, "--report-json", rep, stdin=text)
+            self.assertEqual(code, 0, out)
+            with open(rep) as fh:
+                data = json.load(fh)
+            got = {(r["domain"], r["type"]): r for r in data["records"]}
+            self.assertEqual(got["proxmox.home.lan", "A"]["outcome"], "unchanged")
+            self.assertEqual(got["chat.home.lan", "A"]["outcome"], "skipped")
+            self.assertEqual(got["chat.home.lan", "A"]["conflict"], "client_managed")
+            self.assertIn("client 'Chat box' (10.3.3.3)", got["chat.home.lan", "A"]["reason"])
+            self.assertEqual(data["unifi_before_on_clients"], 2)
+            self.assertIn("1 record(s) skipped because the name is set on a client device", out)
+        self.assertEqual(self.mock.by_domain("proxmox.home.lan"), [])
+        self.assertEqual([p["type"] for p in self.mock.by_domain("chat.home.lan")], ["AAAA_RECORD"])
+        self.assertEqual(len(self.mock.by_domain("off.home.lan")), 1)
+        self.assertEqual(clients_before, json.dumps(self.mock.clients))
+        self.assertFalse([r for r in self.mock.requests if "rest/user" in r[1] and r[0] != "GET"])
+
+    def test_cname_on_a_client_name_is_skipped(self):
+        self.add_clients()
+        code, out = self.run_tool("--yes", "--on-conflict", "overwrite", stdin="chat.home.lan CNAME nas.home.lan\n")
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 skipped", out)
+        self.assertNotIn("UniFi already has every imported record", out)
+        self.assertEqual(self.mock.writes, 0)
+
+    def test_client_records_in_backup_json_only(self):
+        self.add_clients()
+        code, out = self.run_tool("--dry-run", "--backup-dir", "bk", stdin="10.9.9.9 new.home.lan\n")
+        self.assertEqual(code, 0, out)
+        for name in os.listdir(os.path.join(self.tmp, "bk")):
+            with open(os.path.join(self.tmp, "bk", name)) as fh:
+                text = fh.read()
+            if name.endswith(".csv"):  # re-importing it must not duplicate client records
+                self.assertNotIn("chat.home.lan", text)
+            else:
+                data = json.loads(text)
+                self.assertEqual(data["count"], len(data["policies"]))
+                self.assertEqual([c["domain"] for c in data["client_records"]],
+                                 ["proxmox.home.lan", "chat.home.lan"])
+
+    def test_unreadable_client_list_warns_and_carries_on(self):
+        self.add_clients()
+        rep = os.path.join(self.tmp, "r.json")
+        for status in (401, 403, 404, 500):
+            self.mock.clients_status = status
+            code, out = self.run_tool("--yes", "--report-json", rep, stdin=f"10.9.9.9 new{status}.home.lan\n")
+            self.assertEqual(code, 0, out)
+            self.assertIn("names already used by a client aren't detected", out)
+            self.assertRegex(out, r"Records set on clients +NOT CHECKED")
+            self.assertTrue(self.mock.by_domain(f"new{status}.home.lan"))
+            with open(rep) as fh:
+                self.assertIsNone(json.load(fh)["unifi_before_on_clients"])
+
+    def test_client_record_address(self):
+        def value(**c):
+            e = uid.client_to_existing(dict({"local_dns_record": "X.lan", "local_dns_record_enabled": True}, **c))
+            return e.domain, e.rtype, e.value, e.client
+        self.assertEqual(value(name="n", use_fixedip=True, fixed_ip="10.0.0.1", last_ip="10.0.0.2"),
+                         ("x.lan", "A", "10.0.0.1", "n"))
+        self.assertEqual(value(hostname="h", use_fixedip=False, fixed_ip="10.0.0.1", last_ip="10.0.0.2"),
+                         ("x.lan", "A", "10.0.0.2", "h"))
+        self.assertEqual(value(mac="02:00"), ("x.lan", "A", "", "02:00"))
+        self.assertIsNone(uid.client_to_existing({"name": "no record"}))
+
+    def test_client_api_address(self):
+        for base, want in (("https://h/proxy/network/integration", "https://h/proxy/network"),
+                           ("https://h:8443/integration", "https://h:8443")):
+            c, seen = uid.UniFiClient(base, "k"), {}
+            c.request = lambda m, p, **kw: (seen.update(path=p, **kw), ({"data": []}, 0.0))[1]
+            self.assertEqual(c.clients("a b"), [])
+            self.assertEqual((seen["base"], seen["path"]), (want, "/api/s/a%20b/rest/user"))
+        with self.assertRaises(uid.ApiError):
+            uid.UniFiClient("https://h/custom", "k").clients("default")
+
     def test_refuses_to_write_without_confirmation(self):
         code, out = self.run_tool("-i", self.records)
         self.assertEqual(code, 0, out)

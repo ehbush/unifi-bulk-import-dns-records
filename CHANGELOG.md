@@ -3,6 +3,17 @@
 All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-23
+
+### Fixed
+- **Records set on client devices are no longer missed.** UniFi's DNS list also shows each client's "Local DNS Record", but the official API leaves those out. They were missing from the count and the backup, and importing one of their names was planned as a *new* record, even with a different address.
+- "UniFi already has every imported record" is no longer shown when records were skipped.
+
+### Added
+- Names set on a client are compared with the import: the same address is *unchanged*, anything else is *skipped* and names the client. Client settings are never changed, whatever `--on-conflict` says.
+- Client records are listed in the JSON backup (`client_records`) and counted in the report (`unifi_before_on_clients`).
+- If client records can't be read (they come from an older, undocumented UniFi API), the script warns, marks them `NOT CHECKED` and carries on.
+
 ## [1.1.0] - 2026-12-09
 
 ### Added
